@@ -78,7 +78,7 @@ class PropertyDialog final : public wxDialog {
 			{"furisx", _("Reading scale X (%)")}, {"furisy", _("Reading scale Y (%)")},
 			{"furifsp", _("Reading spacing"), Kind::Signed},
 			{"furistyle", _("Reading style"), Kind::Choice, {_("Normal (0)"), _("Compatible normal (1)"), _("Manga X-fit (2)")}},
-			{"furipos", _("Reading offset X, Y"), Kind::Pair},
+			{"furim", _("Reading margins (along, outward)"), Kind::Pair},
 			{"furiap", _("Automatic reading gap"), Kind::Choice, boolean},
 			{"furiplaceauto", _("Outward reading placement"), Kind::Choice, boolean},
 			{"furichangepos", _("Reading clearance"), Kind::Choice, {_("Compact"), _("Reserve block space"), _("Strict interline")}}};

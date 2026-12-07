@@ -53,6 +53,7 @@ StyleValues Defaults(AssStyle const& style, int wrap) {
 	for (auto key : {"furisx", "furisy"}) v[key].value = "50";
 	for (auto key : {"furifsp", "furistyle", "furiplaceauto", "furichangepos", "vert", "vtype", "vdir", "vsp", "vcolsp"}) v[key].value = "0";
 	v["furipos"].value = "0,0";
+	v["furim"].value = "0,0";
 	v["q"].value = std::to_string(std::max(0, std::min(3, wrap)));
 	v["ta"].value = std::to_string(std::clamp(style.alignment, 1, 9));
 	v["box"].value = style.borderstyle == 4 ? "1" : "0";
@@ -162,7 +163,7 @@ std::map<std::string, StyleValue> Assign(Token const& token, StyleValues const& 
 		}
 		return {{"boxp", {sides[0] + ',' + sides[1] + ',' + sides[2] + ',' + sides[3], true}}};
 	}
-	if (key == "furipos") {
+	if (key == "furipos" || key == "furim") {
 		if (arg.empty()) return {{key, {defaults.at(key).value, false}}};
 		auto comma = arg.find(',');
 		if (comma == arg.npos || arg.find(',', comma + 1) != arg.npos) return {};
@@ -419,7 +420,7 @@ std::vector<std::string> StyleMetadataDraft::Texts(AssStyle const& style, int wr
 			auto it = pending.find(other);
 			if (it != pending.end() && it->second == entry.second) { key.pop_back(); pending.erase(it); }
 		}
-		append += '\\' + key + (key == "furipos" || key == "boxp" ? '(' + *entry.second + ')' : *entry.second);
+		append += '\\' + key + (key == "furipos" || key == "furim" || key == "boxp" ? '(' + *entry.second + ')' : *entry.second);
 	}
 	if (!append.empty()) {
 		if (!result.empty() && Appendable(result.back()))

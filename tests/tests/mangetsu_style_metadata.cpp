@@ -407,6 +407,21 @@ TEST(MangetsuStyleMetadata, CanonicalNumbersRejectNonfiniteAndTrailingJunk) {
 	EXPECT_TRUE(mangetsu::ParseStyleNumber("-2.5", value)); EXPECT_EQ(value, -2.5);
 	EXPECT_TRUE(mangetsu::ParseStyleNumber("1e2", value)); EXPECT_EQ(value, 100);
 }
+TEST(MangetsuStyleMetadata, ReadingMarginsKeepLegacyOffsetsAndDistinguishExplicitZero) {
+	AssFile file; auto& style = AddStyle(file);
+	Add(file, "{\\furipos(-2,3)\\furim(-1,~+4)}");
+	StyleMetadataDraft draft(file, style);
+	EXPECT_EQ(draft.Values(style, 0).at("furim").value, "-1,4");
+	EXPECT_EQ(draft.Values(style, 0).at("furipos").value, "-2,3");
+	draft.Set("furim", "0,0");
+	EXPECT_TRUE(draft.Values(style, 0).at("furim").assigned);
+	EXPECT_NE(draft.Texts(style, 0).back().find("\\furim(0,0)"), std::string::npos);
+	EXPECT_NE(draft.Texts(style, 0).back().find("\\furipos(-2,3)"), std::string::npos);
+	draft.Set("furim", std::nullopt);
+	EXPECT_FALSE(draft.Values(style, 0).at("furim").assigned);
+	EXPECT_NE(draft.Texts(style, 0).back().find("\\furipos(-2,3)"), std::string::npos);
+}
+
 TEST(MangetsuStyleMetadata, BareOffsetsRestoreAutomaticPlacementInsteadOfExplicitZero) {
 	AssFile file; auto& style = AddStyle(file);
 	Add(file, "{\\furipos(3,4)\\furipos}");

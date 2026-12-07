@@ -100,3 +100,7 @@ Japanese font fallback with representative installed fonts. These checks are
 not substitutes for native and GUI test results.
 Also export ASS with Transform Framerate enabled and confirm the initial
 metadata comments remain byte-identical while ordinary event timings change.
+
+### Furigana reading margins
+
+The Furigana page authors `\furim(x,y)`. X follows the reading axis and positive Y moves away from the base; negative Y permits overlap. Explicit `(0,0)` takes precedence over legacy `\furipos`. Reset removes the margin assignment and retains any legacy offset. Existing offset tags are not automatically converted because their axes and placement semantics differ.
