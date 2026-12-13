@@ -289,6 +289,10 @@ static void load_protos() {
 	proto[i].name = "\\furipos";
 	proto[i].AddParam(VariableDataType::FLOAT, AssParameterClass::ABSOLUTE_SIZE_X);
 	proto[i++].AddParam(VariableDataType::FLOAT, AssParameterClass::ABSOLUTE_SIZE_Y);
+	// furim uses reading-relative axes, not fixed physical X/Y axes.
+	proto[i].name = "\\furim";
+	proto[i].AddParam(VariableDataType::FLOAT, AssParameterClass::NORMAL);
+	proto[i++].AddParam(VariableDataType::FLOAT, AssParameterClass::NORMAL);
 	proto[i++].Set("\\clips", VariableDataType::FLOAT);
 	proto[i++].Set("\\furistyle", VariableDataType::INT);
 	proto[i++].Set("\\furisx", VariableDataType::FLOAT);
@@ -312,6 +316,10 @@ static void load_protos() {
 	// The optional ninth value distinguishes a local plane matrix from the
 	// original eight-value text-bounds corner pin.
 	proto[i].AddParam(VariableDataType::FLOAT, AssParameterClass::NORMAL, OPTIONAL_9);
+	++i;
+	proto[i].name = "\\mpersp";
+	for (int parameter = 0; parameter < 8; ++parameter)
+		proto[i].AddParam(VariableDataType::FLOAT);
 	++i;
 	proto[i].name = "\\distort";
 	for (int parameter = 0; parameter < 6; ++parameter)
