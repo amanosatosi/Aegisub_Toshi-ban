@@ -28,6 +28,7 @@
 // Aegisub Project http://www.aegisub.org/
 
 #include "ass_exporter.h"
+#include "auto4_base.h"
 #include "ass_file.h"
 #include "compat.h"
 #include "include/aegisub/context.h"
@@ -52,6 +53,7 @@
 
 namespace {
 class DialogExport {
+	Automation4::ScriptExecutionGuard script_execution_guard;
 	wxDialog d;
 	agi::Context *c;
 
@@ -200,13 +202,13 @@ void DialogExport::OnProcess(wxCommandEvent &) {
 	}
 	catch (agi::UserCancelException const&) { }
 	catch (agi::Exception const& err) {
-		wxMessageBox(to_wx(err.GetMessage()), "Error exporting subtitles", wxOK | wxICON_ERROR | wxCENTER, &d);
+		wxMessageBox(to_wx(err.GetMessage()), _("Error exporting subtitles"), wxOK | wxICON_ERROR | wxCENTER, &d);
 	}
 	catch (std::exception const& err) {
-		wxMessageBox(to_wx(err.what()), "Error exporting subtitles", wxOK | wxICON_ERROR | wxCENTER, &d);
+		wxMessageBox(to_wx(err.what()), _("Error exporting subtitles"), wxOK | wxICON_ERROR | wxCENTER, &d);
 	}
 	catch (...) {
-		wxMessageBox("Unknown error", "Error exporting subtitles", wxOK | wxICON_ERROR | wxCENTER, &d);
+		wxMessageBox(_("Unknown error"), _("Error exporting subtitles"), wxOK | wxICON_ERROR | wxCENTER, &d);
 	}
 
 	d.EndModal(0);

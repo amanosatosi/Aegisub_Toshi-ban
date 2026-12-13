@@ -33,6 +33,7 @@
 ///
 
 #include "main.h"
+#include "startup_timing.h"
 
 #include "ass_file.h"
 #include "command/command.h"
@@ -88,6 +89,10 @@ wxIMPLEMENT_APP(AegisubApp);
 
 static const char *LastStartupState = nullptr;
 
+void LogStartupTiming(char const *stage) {
+	LOG_I("startup/timing") << stage << ": " << StartupMilliseconds(StartupStarted()) << " ms since OnInit";
+}
+
 #ifdef WITH_STARTUPLOG
 #define StartupLog(a) MessageBox(0, L ## a, L"Aegisub startup log", 0)
 #else
@@ -114,6 +119,7 @@ static wxString exception_message = "Oops, Aegisub has crashed!\n\nAn attempt ha
 /// @brief Gets called when application starts.
 /// @return bool
 bool AegisubApp::OnInit() {
+	StartupStarted() = std::chrono::steady_clock::now();
 	// App name (yeah, this is a little weird to get rid of an odd warning)
 #if defined(__WXMSW__) || defined(__WXMAC__)
 	SetAppName("Aegisub");
@@ -216,7 +222,7 @@ bool AegisubApp::OnInit() {
 		config::opt->Remove("Video/Playback/Speed");
 	}
 	catch (agi::Exception const& err) {
-		wxMessageBox("Configuration file is invalid. Error reported:\n" + to_wx(err.GetMessage()), "Error");
+		wxMessageBox(_("Configuration file is invalid. Error reported:\n") + to_wx(err.GetMessage()), _("Error"));
 	}
 
 #ifdef _WIN32
@@ -295,22 +301,6 @@ bool AegisubApp::OnInit() {
 		// Font discovery happens when the selected subtitle provider is opened.
 		// Do not warm three separate font indexes for two unused renderers.
 
-		// Enumerating providers registers the available renderers. Handle the
-		// migration before creating any project/video renderer for this session.
-		StartupLog("Offer Mangetsu renderer");
-		if (HandleMangetsuRendererOffer(*config::opt, SubtitlesProviderFactory::GetClasses(), []() -> std::optional<bool> {
-			// CI GUI smoke runs must not block on an unattended migration dialog.
-			wxString ci;
-			if (wxGetEnv("CI", &ci) && ci == "true") return std::nullopt;
-			return wxMessageBox(_("New renderer \"Mangetsu\" added. Would you like to use it?"),
-				_("Subtitle renderer"), wxYES_NO | wxCENTER) == wxYES;
-		})) {
-			try { config::opt->Flush(); }
-			catch (agi::fs::FileSystemError const& e) {
-				wxMessageBox(to_wx(e.GetMessage()), "Error saving config file", wxOK | wxICON_ERROR | wxCENTER);
-			}
-		}
-
 		// Load Automation scripts
 		StartupLog("Load global Automation scripts");
 		config::global_scripts = new Automation4::AutoloadScriptManager(OPT_GET("Path/Automation/Autoload")->GetString());
@@ -326,6 +316,35 @@ bool AegisubApp::OnInit() {
 		// Open main frame
 		StartupLog("Create main window");
 		NewProjectContext();
+		// Observe application idle: MSW need not dispatch idle to each frame.
+		// Ignore nested initialization loops; this must be a genuine idle after
+		// OnInit, with a live editor. Minimized windows must still start autoload.
+		// No timer or posted callback emits timing.
+		Bind(wxEVT_IDLE, [this, pending = true](wxIdleEvent& event) mutable {
+			if (pending && startup_initialized && !frames.empty()) {
+				pending = false;
+				LogStartupTiming("First responsive idle event");
+				// The manager constructor performs no file or Lua work.
+				config::global_scripts->Reload();
+				CallAfter([this] {
+					if (frames.empty() || config::opt->Has(MangetsuRendererOfferKey)) return;
+					wxString ci;
+					if (wxGetEnv("CI", &ci) && ci == "true") return;
+					// This one-time offer needs only Mangetsu, never a provider enumeration.
+					std::vector<std::string> providers;
+					if (OPT_GET("Subtitle/Provider")->GetString() == "Mangetsu" || mangetsu::IsAvailable())
+						providers.push_back("Mangetsu");
+					if (HandleMangetsuRendererOffer(*config::opt, providers, [this]() -> std::optional<bool> {
+						return wxMessageBox(_("New renderer \"Mangetsu\" added. Would you like to use it?"),
+							_("Subtitle renderer"), wxYES_NO | wxCENTER, frames.front()) == wxYES;
+					})) {
+						try { config::opt->Flush(); }
+						catch (agi::fs::FileSystemError const& e) { LOG_E("startup/migration") << e.GetMessage(); }
+					}
+				});
+			}
+			event.Skip();
+		});
 
 		// Version checker
 		StartupLog("Possibly perform automatic updates check");
@@ -338,7 +357,7 @@ bool AegisubApp::OnInit() {
 				config::opt->Flush();
 			}
 			catch (agi::fs::FileSystemError const& e) {
-				wxMessageBox(to_wx(e.GetMessage()), "Error saving config file", wxOK | wxICON_ERROR | wxCENTER);
+				wxMessageBox(to_wx(e.GetMessage()), _("Error saving config file"), wxOK | wxICON_ERROR | wxCENTER);
 			}
 #endif
 		}
@@ -354,16 +373,16 @@ bool AegisubApp::OnInit() {
 			OpenFiles(wxArrayStringsAdapter(args.size() - 1, &args[1]));
 	}
 	catch (agi::Exception const& e) {
-		wxMessageBox(to_wx(e.GetMessage()), "Fatal error while initializing");
+		wxMessageBox(to_wx(e.GetMessage()), _("Fatal error while initializing"));
 		return false;
 	}
 	catch (std::exception const& e) {
-		wxMessageBox(to_wx(e.what()), "Fatal error while initializing");
+		wxMessageBox(to_wx(e.what()), _("Fatal error while initializing"));
 		return false;
 	}
 #ifndef _DEBUG
 	catch (...) {
-		wxMessageBox("Unhandled exception","Fatal error while initializing");
+		wxMessageBox(_("Unhandled exception"),_("Fatal error while initializing"));
 		return false;
 	}
 #endif
@@ -372,6 +391,9 @@ bool AegisubApp::OnInit() {
 	CleanCache(config::path->Decode(OPT_GET("Path/Auto/Save")->GetString()), "*.AUTOSAVE.ass", 100, 1000);
 
 	StartupLog("Initialization complete");
+	LogStartupTiming("Application initialization");
+	startup_initialized = true;
+	wxWakeUpIdle(); // Request delivery once the native message queue becomes idle.
 	return true;
 }
 
@@ -388,12 +410,13 @@ int AegisubApp::OnExit() {
 		wxTheClipboard->Close();
 	}
 
+	delete config::global_scripts;
+	config::global_scripts = nullptr;
+
 	delete config::opt;
 	delete config::mru;
 	hotkey::clear();
 	cmd::clear();
-
-	delete config::global_scripts;
 
 	AssExportFilterChain::Clear();
 
@@ -488,7 +511,7 @@ void AegisubApp::UnhandledException(bool stackWalk) {
 		wxMessageBox(agi::wxformat(exception_message, path), _("Program error"), wxOK | wxICON_ERROR | wxCENTER, nullptr);
 	}
 	else if (LastStartupState) {
-		wxMessageBox(fmt_wx("Aegisub has crashed while starting up!\n\nThe last startup step attempted was: %s.", LastStartupState), _("Program error"), wxOK | wxICON_ERROR | wxCENTER);
+		wxMessageBox(fmt_tl("Aegisub has crashed while starting up!\n\nThe last startup step attempted was: %s.", LastStartupState), _("Program error"), wxOK | wxICON_ERROR | wxCENTER);
 	}
 #endif
 }
@@ -498,6 +521,7 @@ void AegisubApp::OnUnhandledException() {
 }
 
 void AegisubApp::OnFatalException() {
+	LOG_E("crash/fatal") << "Windows fatal exception handler entered";
 	UnhandledException(true);
 }
 
@@ -534,6 +558,7 @@ int AegisubApp::OnRun() {
 
 	// Report errors
 	if (!error.empty()) {
+		LOG_E("crash/unhandled") << error;
 		crash_writer::Write(error);
 		OnUnhandledException();
 	}

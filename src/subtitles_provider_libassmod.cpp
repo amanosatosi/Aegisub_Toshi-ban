@@ -20,6 +20,7 @@
 ///
 
 #include "subtitles_provider_libassmod.h"
+#include "startup_timing.h"
 #include "subtitles_provider_libassmod_render.h"
 
 #include "ass_attachment.h"
@@ -108,6 +109,8 @@ using AssSetTagImageRGBAFunc = int (*)(ASS_Renderer *, const char *, ASS_TagImag
 #endif
 
 struct LibassModApi : custom_subtitles::RenderApi {
+	int (*ass_get_perspective_layout)(ASS_Renderer *, int, int *, double *, double *) = nullptr;
+	int (*ass_process_mangetsu_metadata_line)(ASS_Track*, const char*, const char*, const char*, const char*, int, int) = nullptr;
 	LibassModHandle handle = nullptr;
 	AssLibraryInitFunc ass_library_init = nullptr;
 	AssLibraryDoneFunc ass_library_done = nullptr;
@@ -141,7 +144,8 @@ struct AssCompatBackend {
 	bool api_loaded = false;
 	std::string api_error;
 	std::string loaded_library_name;
-	std::once_flag api_once;
+	std::mutex api_mutex;
+	bool api_attempted = false;
 	ASS_Library *library = nullptr;
 	std::unique_ptr<agi::dispatch::Queue> cache_queue;
 	std::once_flag cache_queue_once;
@@ -315,6 +319,8 @@ bool LoadLibassModApi(AssCompatBackend &backend, std::string &error) {
 	LoadOptionalSymbol(backend, "ass_set_tag_image_rgba", api.ass_set_tag_image_rgba);
 #endif
 	LoadOptionalSymbol(backend, "ass_composite_images_bgra", api.ass_composite_images_bgra);
+	LoadOptionalSymbol(backend, "ass_process_mangetsu_metadata_line", api.ass_process_mangetsu_metadata_line);
+	LoadOptionalSymbol(backend, "ass_get_perspective_layout", api.ass_get_perspective_layout);
 	LoadOptionalSymbol(backend, "ass_render_frame_rgba", api.ass_render_frame_rgba);
 	LoadOptionalSymbol(backend, "ass_free_images_rgba", api.ass_free_images_rgba);
 	LoadOptionalSymbol(backend, "ass_render_frame_auto", api.ass_render_frame_auto);
@@ -345,13 +351,16 @@ bool LoadLibassModApi(AssCompatBackend &backend, std::string &error) {
 	return true;
 }
 
-bool EnsureBackend(AssCompatBackend &backend, std::string *error) {
-	std::call_once(backend.api_once, [&] {
+bool EnsureBackend(AssCompatBackend &backend, std::string *error, bool refresh = false) {
+	std::lock_guard<std::mutex> lock(backend.api_mutex);
+	if (!backend.api_attempted || (refresh && !backend.api_loaded)) {
+		backend.api_attempted = true;
+		backend.api_error.clear();
 		backend.api_loaded = LoadLibassModApi(backend, backend.api_error);
 		if (!backend.api_loaded)
 			LOG_I(backend.config.log_name) << "Subtitle renderer " << backend.config.display_name
 				<< ": unavailable (" << backend.api_error << ")";
-	});
+	}
 	if (!backend.api_loaded && error)
 		*error = backend.api_error;
 	return backend.api_loaded;
@@ -748,6 +757,7 @@ std::vector<std::string> collect_img_paths(const char *data, size_t len) {
 struct cache_thread_shared {
 	AssCompatBackend *backend = nullptr;
 	ASS_Renderer *renderer = nullptr;
+	double initialization_ms = 0;
 	std::atomic<bool> ready{false};
 	~cache_thread_shared() {
 		if (renderer && backend && backend->api.ass_renderer_done)
@@ -929,6 +939,9 @@ public:
 	}
 
 	void DrawSubtitles(VideoFrame &dst, double time) override;
+	bool SupportsMangetsuStyleMetadata() const override {
+		return &backend == &mangetsu_backend && backend.api.ass_process_mangetsu_metadata_line;
+	}
 
 	void Reinitialize() override {
 		// No need to reinit if we're not even done with the initial init
@@ -959,6 +972,7 @@ LibassModSubtitlesProvider::LibassModSubtitlesProvider(AssCompatBackend &backend
 	auto state = shared;
 	state->backend = &backend;
 	backend.cache_queue->Async([state, &backend] {
+		auto started = std::chrono::steady_clock::now();
 		auto &api = backend.api;
 		auto ass_renderer = api.ass_renderer_init(backend.library);
 		if (ass_renderer) {
@@ -966,11 +980,15 @@ LibassModSubtitlesProvider::LibassModSubtitlesProvider(AssCompatBackend &backend
 			api.ass_set_fonts(ass_renderer, nullptr, "Sans", 1, nullptr, true);
 		}
 		state->renderer = ass_renderer;
+		state->initialization_ms = StartupMilliseconds(started);
 		state->ready = true;
 	});
 }
 
 LibassModSubtitlesProvider::~LibassModSubtitlesProvider() {
+	// The cache job can outlive this provider and application logging.
+	if (shared->ready)
+		LOG_I("startup/renderer") << backend.config.display_name << " renderer/font initialization: " << shared->initialization_ms << " ms";
 	if (ass_track) backend.api.ass_free_track(ass_track);
 }
 
@@ -988,6 +1006,23 @@ void LibassModSubtitlesProvider::DrawSubtitles(VideoFrame &frame, double time) {
 	api.ass_set_storage_size(ass_renderer, frame.width, frame.height);
 	const long long time_ms = static_cast<long long>(std::floor(time * 1000.0 + 1e-6));
 	custom_subtitles::DrawFrame(api, ass_renderer, ass_track, time_ms, frame);
+	if (!api.ass_get_perspective_layout || !frame.width || !frame.height)
+		return;
+	for (int index = 0;; ++index) {
+		int event_index;
+		VideoPerspectiveLayout layout;
+		int result = api.ass_get_perspective_layout(ass_renderer, index, &event_index,
+			layout.rect.data(), layout.corners.data());
+		if (result < 0) break;
+		if (!result || event_index < 0 || static_cast<size_t>(event_index) >= rendered_line_ids.size())
+			continue;
+		layout.line_id = rendered_line_ids[event_index];
+		for (size_t i = 0; i < layout.rect.size(); ++i)
+			layout.rect[i] /= i % 2 ? frame.height : frame.width;
+		for (size_t i = 0; i < layout.corners.size(); ++i)
+			layout.corners[i] /= i % 2 ? frame.height : frame.width;
+		frame.perspective_layouts.push_back(layout);
+	}
 }
 }
 
@@ -996,8 +1031,8 @@ std::unique_ptr<SubtitlesProvider> Create(std::string const&, agi::BackgroundRun
 	return agi::make_unique<LibassModSubtitlesProvider>(libassmod_backend, br);
 }
 
-bool IsAvailable(std::string *error) {
-	return EnsureBackend(libassmod_backend, error);
+bool IsAvailable(std::string *error, bool refresh) {
+	return EnsureBackend(libassmod_backend, error, refresh);
 }
 
 std::string PrimaryLibraryName() {
@@ -1035,8 +1070,8 @@ std::unique_ptr<SubtitlesProvider> Create(std::string const&, agi::BackgroundRun
 	return agi::make_unique<LibassModSubtitlesProvider>(mangetsu_backend, br);
 }
 
-bool IsAvailable(std::string *error) {
-	return EnsureBackend(mangetsu_backend, error);
+bool IsAvailable(std::string *error, bool refresh) {
+	return EnsureBackend(mangetsu_backend, error, refresh);
 }
 
 std::string PrimaryLibraryName() {

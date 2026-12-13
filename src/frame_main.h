@@ -28,6 +28,7 @@
 // Aegisub Project http://www.aegisub.org/
 
 #include <memory>
+#include <libaegisub/signal.h>
 #include <wx/frame.h>
 #include <wx/timer.h>
 
@@ -36,6 +37,10 @@ class AsyncVideoProvider;
 class AudioBox;
 class VideoBox;
 class wxWindow;
+class wxGauge;
+class wxStaticText;
+class wxStaticBitmap;
+namespace Automation4 { struct AutoloadProgress; }
 namespace agi { class AudioProvider; }
 namespace agi { struct Context; class OptionValue; }
 
@@ -55,6 +60,18 @@ class FrameMain : public wxFrame {
 	int fileLockWarnings = 0; // Satoshi: count how many times save hit a lock
 	wxTimer StatusClear;   ///< Status bar timeout timer
 	wxTimer AlignmentPickerTimer;
+	wxTimer automation_hide_timer;
+	agi::signal::Connection automation_progress_connection;
+	wxWindow *automation_panel = nullptr;
+	wxStaticText *automation_title = nullptr;
+	wxStaticBitmap *automation_icon = nullptr;
+	int automation_status_width = 0;
+	void InitAutomationProgress();
+	void ScaleAutomationProgress();
+	void PositionAutomationProgress();
+	wxStaticText *automation_count = nullptr;
+	wxGauge *automation_gauge = nullptr;
+	void UpdateAutomationProgress(Automation4::AutoloadProgress const& progress);
 	wxWindow *alignmentPicker = nullptr;
 	wxWindow *mainPanel = nullptr;
 	wxWindow *timing39Countdown = nullptr;

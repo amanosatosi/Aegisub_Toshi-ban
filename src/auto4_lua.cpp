@@ -33,6 +33,7 @@
 ///
 
 #include "auto4_lua.h"
+#include "auto4_lua_init.h"
 
 #include "ass_dialogue.h"
 #include "ass_file.h"
@@ -70,6 +71,8 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/scope_exit.hpp>
 #include <cassert>
+#include <chrono>
+#include <libaegisub/log.h>
 #include <mutex>
 #include <wx/clipbrd.h>
 #include <wx/log.h>
@@ -79,6 +82,62 @@ using namespace agi::lua;
 using namespace Automation4;
 
 namespace {
+	bool IsDependencyControl(std::string name) {
+		boost::to_lower(name);
+		std::replace(name.begin(), name.end(), '/', '.');
+		std::replace(name.begin(), name.end(), '\\', '.');
+		return ('.' + name + '.').find(".dependencycontrol.") != std::string::npos;
+	}
+
+	int GuardDependencyControl(lua_State *L) {
+		if (GetScriptLoadContext() && IsDependencyControl(luaL_checkstring(L, 1))
+			&& !WaitForDependencyControl())
+			return luaL_error(L, "Automation loading cancelled");
+		lua_pushvalue(L, lua_upvalueindex(1));
+		lua_insert(L, 1);
+		lua_call(L, 1, 1); // Preserve the original preload searcher.
+		return 1;
+	}
+
+	struct LuaLoadProfile {
+		agi::lua::LoadTimings files;
+		double state = 0, bootstrap = 0, execution = 0, modules = 0, includes = 0;
+		unsigned require_depth = 0;
+	};
+
+	int TimedRequire(lua_State *L) {
+		int args = lua_gettop(L);
+		lua_getfield(L, LUA_REGISTRYINDEX, "aegisub_load_profile");
+		auto profile = static_cast<LuaLoadProfile *>(lua_touserdata(L, -1));
+		lua_pop(L, 1);
+		lua_pushvalue(L, lua_upvalueindex(1));
+		lua_insert(L, 1);
+		if (!profile) { lua_call(L, args, LUA_MULTRET); return lua_gettop(L); }
+		auto start = std::chrono::steady_clock::now();
+		++profile->require_depth;
+		int failed = lua_pcall(L, args, LUA_MULTRET, 0);
+		if (!--profile->require_depth)
+			profile->modules += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		if (failed) return lua_error(L);
+		return lua_gettop(L);
+	}
+
+	void BeginRequireProfiling(lua_State *L, LuaLoadProfile *profile) {
+		lua_pushlightuserdata(L, profile); lua_setfield(L, LUA_REGISTRYINDEX, "aegisub_load_profile");
+		lua_getglobal(L, "require");
+		lua_pushvalue(L, -1); lua_setfield(L, LUA_REGISTRYINDEX, "aegisub_original_require");
+		lua_pushcclosure(L, TimedRequire, 1); lua_setglobal(L, "require");
+	}
+
+	void EndRequireProfiling(lua_State *L) {
+		lua_getglobal(L, "require");
+		bool restore = lua_tocfunction(L, -1) == TimedRequire;
+		lua_pop(L, 1);
+		if (restore) { lua_getfield(L, LUA_REGISTRYINDEX, "aegisub_original_require"); lua_setglobal(L, "require"); }
+		lua_pushnil(L); lua_setfield(L, LUA_REGISTRYINDEX, "aegisub_load_profile");
+		lua_pushnil(L); lua_setfield(L, LUA_REGISTRYINDEX, "aegisub_original_require");
+	}
+
 	wxString get_wxstring(lua_State *L, int idx)
 	{
 		return wxString::FromUTF8(lua_tostring(L, idx));
@@ -121,33 +180,36 @@ namespace {
 	int get_translation(lua_State *L)
 	{
 		wxString str(check_wxstring(L, 1));
-		push_value(L, std::string(wxGetTranslation(str).utf8_str()));
+		auto translated = std::make_shared<std::string>();
+		if (!ScriptLoadOnMain([translated, str] { *translated = std::string(wxGetTranslation(str).utf8_str()); }))
+			return error(L, "Automation loading cancelled");
+		push_value(L, *translated);
 		return 1;
 	}
 
 	const char *clipboard_get()
 	{
-		std::string data;
-		agi::dispatch::Main().Sync([&] { data = GetClipboard(); });
-		if (data.empty())
+		auto data = std::make_shared<std::string>();
+		if (!ScriptLoadOnMain([data] { *data = GetClipboard(); })) return nullptr;
+		if (data->empty())
 			return nullptr;
-		return strndup(data);
+		return strndup(*data);
 	}
 
 	bool clipboard_set(const char *str)
 	{
-		bool succeeded = false;
-
-		agi::dispatch::Main().Sync([&] {
+		auto succeeded = std::make_shared<bool>(false);
+		std::string text(str);
+		if (!ScriptLoadOnMain([succeeded, text] {
 			wxClipboard &cb = *wxTheClipboard;
 			if (cb.Open()) {
-				succeeded = cb.SetData(new wxTextDataObject(wxString::FromUTF8(str)));
+				*succeeded = cb.SetData(new wxTextDataObject(to_wx(text)));
 				cb.Close();
 				cb.Flush();
 			}
-		});
+		})) return false;
 
-		return succeeded;
+		return *succeeded;
 	}
 
 	int clipboard_init(lua_State *L)
@@ -336,7 +398,7 @@ namespace {
 		if (const agi::Context *c = get_context(L))
 			push_value(L, c->path->Decode(path));
 		else
-			push_value(L, config::path->Decode(path));
+			push_value(L, GetScriptLoadContext() ? GetScriptLoadContext()->paths->Decode(path) : config::path->Decode(path));
 		return 1;
 	}
 
@@ -408,12 +470,14 @@ namespace {
 
 	int lua_get_text_cursor(lua_State *L)
 	{
+		if (!get_context(L)) { lua_pushnil(L); return 1; }
 		push_value(L, get_context(L)->textSelectionController->GetStagedInsertionPoint() + 1);
 		return 1;
 	}
 
 	int lua_set_text_cursor(lua_State *L)
 	{
+		if (!get_context(L)) return 0;
 		int point = lua_tointeger(L, -1) - 1;
 		lua_pop(L, 1);
 		get_context(L)->textSelectionController->StageSetInsertionPoint(point);
@@ -422,6 +486,7 @@ namespace {
 
 	int lua_get_text_selection(lua_State *L)
 	{
+		if (!get_context(L)) { lua_pushnil(L); return 1; }
 		const agi::Context *c = get_context(L);
 		int start = c->textSelectionController->GetStagedSelectionStart() + 1;
 		int end = c->textSelectionController->GetStagedSelectionEnd() + 1;
@@ -432,6 +497,7 @@ namespace {
 
 	int lua_set_text_selection(lua_State *L)
 	{
+		if (!get_context(L)) return 0;
 		int start = lua_tointeger(L, -2) - 1;
 		int end = lua_tointeger(L, -1) - 1;
 		lua_pop(L, 2);
@@ -441,6 +507,7 @@ namespace {
 
 	int lua_is_modified(lua_State *L)
 	{
+		if (!get_context(L)) { lua_pushnil(L); return 1; }
 		push_value(L, get_context(L)->subsController->IsModified());
 		return 1;
 	}
@@ -534,6 +601,7 @@ namespace {
 	};
 	class LuaScript final : public Script {
 		lua_State *L = nullptr;
+		LuaLoadProfile profile;
 
 		std::string name;
 		std::string description;
@@ -541,6 +609,8 @@ namespace {
 		std::string version;
 
 		std::vector<cmd::Command*> macros;
+		std::vector<std::unique_ptr<cmd::Command>> pending_commands;
+		bool published = false;
 		std::vector<std::unique_ptr<ExportFilter>> filters;
 
 		/// load script and create internal structures etc.
@@ -561,7 +631,9 @@ namespace {
 		static LuaScript* GetScriptObject(lua_State *L);
 
 		// Script implementation
-		void Reload() override { Create(); }
+		void Reload() override { Create(); Publish(); }
+		void Publish() override;
+		void StageCommand(std::unique_ptr<cmd::Command> command) { pending_commands.push_back(std::move(command)); }
 
 		std::string GetName() const override { return name; }
 		std::string GetDescription() const override { return description; }
@@ -582,6 +654,25 @@ namespace {
 	void LuaScript::Create()
 	{
 		Destroy();
+		profile = {};
+		auto context = GetScriptLoadContext();
+		auto previous = agi::lua::SetLoadTimings(context ? &profile.files : nullptr);
+		auto synchronization_start = ScriptLoadSynchronizationMs();
+		BOOST_SCOPE_EXIT_ALL(&) {
+			if (context && context->profile && L) EndRequireProfiling(L);
+			agi::lua::SetLoadTimings(previous);
+			if (context) LOG_I("startup/automation/script") << GetFilename().string()
+				<< "; state_ms=" << profile.state << "; bootstrap_ms=" << profile.bootstrap
+				<< "; read_ms=" << profile.files.read_ms << "; parse_ms=" << profile.files.parse_ms
+				<< "; execution_ms=" << profile.execution << "; require_ms=" << profile.modules
+				<< "; include_ms=" << profile.includes << "; sync_ms=" << ScriptLoadSynchronizationMs() - synchronization_start;
+		};
+		auto timed = [](double& duration, auto action) {
+			auto start = std::chrono::steady_clock::now();
+			BOOST_SCOPE_EXIT_ALL(&) { duration += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+			return action();
+		};
+		auto state_start = std::chrono::steady_clock::now();
 
 		name = GetPrettyFilename().string();
 
@@ -598,6 +689,7 @@ namespace {
 
 		// register standard libs
 		preload_modules(L);
+		if (auto context = GetScriptLoadContext()) SetInitCancellation(L, &context->cancelled);
 		stackcheck.check_stack(0);
 
 		// dofile and loadfile are replaced with include
@@ -610,13 +702,16 @@ namespace {
 
 		// Replace the default lua module loader with our unicode compatible
 		// one and set the module search path
-		if (!Install(L, include_path)) {
+		profile.state += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - state_start).count();
+		if (context && context->profile) BeginRequireProfiling(L, &profile);
+		if (!timed(profile.bootstrap, [&] { return Install(L, include_path, context ? GuardDependencyControl : nullptr); })) {
 			description = get_string_or_default(L, 1);
 			lua_pop(L, 1);
 			return;
 		}
 		stackcheck.check_stack(0);
 
+		state_start = std::chrono::steady_clock::now();
 		// prepare stuff in the registry
 
 		// store the script's filename
@@ -662,6 +757,7 @@ namespace {
 		lua_settable(L, LUA_GLOBALSINDEX);
 		stackcheck.check_stack(0);
 
+		profile.state += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - state_start).count();
 		// load user script
 		if (!LoadFile(L, GetFilename())) {
 			description = get_string_or_default(L, 1);
@@ -676,7 +772,7 @@ namespace {
 
 		// and execute it
 		// this is where features are registered
-		if (lua_pcall(L, 0, 0, -2)) {
+		if (timed(profile.execution, [&] { return lua_pcall(L, 0, 0, -2); })) {
 			// error occurred, assumed to be on top of Lua stack
 			description = agi::format("Error initialising Lua script \"%s\":\n\n%s", GetPrettyFilename().string(), get_string_or_default(L, -1));
 			lua_pop(L, 2); // error + error handler
@@ -704,6 +800,7 @@ namespace {
 		lua_pop(L, 1);
 		stackcheck.check_stack(0);
 		// if we got this far, the script should be ready
+		if (GetScriptLoadContext()) ClearInitCancellation(L);
 		loaded = true;
 	}
 
@@ -714,13 +811,26 @@ namespace {
 
 		// loops backwards because commands remove themselves from macros when
 		// they're unregistered
-		for (int i = macros.size() - 1; i >= 0; --i)
-			cmd::unreg(macros[i]->name());
+		if (published) {
+			for (int i = static_cast<int>(macros.size()) - 1; i >= 0; --i)
+				cmd::unreg(macros[i]->name());
+		}
+		pending_commands.clear();
+		published = false;
 
 		filters.clear();
 
 		lua_close(L);
 		L = nullptr;
+	}
+
+	void LuaScript::Publish() {
+		if (!L || published) return;
+		// Keep the existing command replacement semantics for scripts sharing a name.
+		published = true;
+		for (auto& command : pending_commands) cmd::reg(std::move(command));
+		pending_commands.clear();
+		for (auto& filter : filters) AssExportFilterChain::Register(filter.get());
 	}
 
 	std::vector<ExportFilter*> LuaScript::GetFilters() const
@@ -734,7 +844,7 @@ namespace {
 	void LuaScript::RegisterCommand(LuaCommand *command)
 	{
 		for (auto macro : macros) {
-			if (macro->name() == command->name()) {
+			if (std::string(macro->name()) == command->name()) {
 				error(L, "A macro named '%s' is already defined in script '%s'",
 					command->StrDisplay(nullptr).utf8_str().data(), name.c_str());
 			}
@@ -763,7 +873,9 @@ namespace {
 
 	int LuaScript::LuaInclude(lua_State *L)
 	{
-		const LuaScript *s = GetScriptObject(L);
+		auto s = GetScriptObject(L);
+		auto start = std::chrono::steady_clock::now();
+		BOOST_SCOPE_EXIT_ALL(&) { s->profile.includes += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
 
 		const std::string filename(check_string(L, 1));
 		agi::fs::path filepath;
@@ -781,6 +893,9 @@ namespace {
 
 		if (!agi::fs::FileExists(filepath))
 			return error(L, "Lua include not found: %s", filename.c_str());
+
+		if (GetScriptLoadContext() && IsDependencyControl(filepath.string()) && !WaitForDependencyControl())
+			return error(L, "Automation loading cancelled");
 
 		if (!LoadFile(L, filepath))
 			return error(L, "Error loading Lua include \"%s\":\n%s", filename.c_str(), check_string(L, 1).c_str());
@@ -851,12 +966,8 @@ namespace {
 	// LuaFeatureMacro
 	int LuaCommand::LuaRegister(lua_State *L)
 	{
-		static std::mutex mutex;
 		auto command = agi::make_unique<LuaCommand>(L);
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			cmd::reg(std::move(command));
-		}
+		LuaScript::GetScriptObject(L)->StageCommand(std::move(command));
 		return 0;
 	}
 
@@ -922,6 +1033,7 @@ namespace {
 
 	bool LuaCommand::Validate(const agi::Context *c)
 	{
+		ScriptExecutionGuard execution_guard;
 		if (!(cmd_type & cmd::COMMAND_VALIDATE)) return true;
 
 		set_context(L, c);
@@ -962,6 +1074,7 @@ namespace {
 
 	void LuaCommand::operator()(agi::Context *c)
 	{
+		ScriptExecutionGuard execution_guard;
 		c->textSelectionController->DropStagedChanges();
 		LuaStackcheck stackcheck(L);
 		set_context(L, c);
@@ -1067,6 +1180,7 @@ namespace {
 
 	bool LuaCommand::IsActive(const agi::Context *c)
 	{
+		ScriptExecutionGuard execution_guard;
 		if (!(cmd_type & cmd::COMMAND_TOGGLE)) return false;
 
 		LuaStackcheck stackcheck(L);
@@ -1126,17 +1240,15 @@ namespace {
 
 	int LuaExportFilter::LuaRegister(lua_State *L)
 	{
-		static std::mutex mutex;
+		// The script owns this filter until it is destroyed; publication is on the UI thread.
 		auto filter = agi::make_unique<LuaExportFilter>(L);
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			AssExportFilterChain::Register(std::move(filter));
-		}
+		filter.release();
 		return 0;
 	}
 
 	void LuaExportFilter::ProcessSubs(AssFile *subs, wxWindow *export_dialog)
 	{
+		ScriptExecutionGuard execution_guard;
 		LuaStackcheck stackcheck(L);
 
 		GetFeatureFunction("run");
@@ -1174,6 +1286,7 @@ namespace {
 
 	std::unique_ptr<ScriptDialog> LuaExportFilter::GenerateConfigDialog(wxWindow *parent, agi::Context *c)
 	{
+		ScriptExecutionGuard execution_guard;
 		if (!has_config)
 			return nullptr;
 

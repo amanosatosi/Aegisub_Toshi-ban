@@ -39,6 +39,9 @@
 #include "include/aegisub/hotkey.h"
 
 #include "ass_file.h"
+#include "auto4_base.h"
+#include "dialogs.h"
+#include "startup_timing.h"
 #include "async_video_provider.h"
 #include "audio_controller.h"
 #include "audio_timing.h"
@@ -66,6 +69,11 @@
 #include <libaegisub/make_unique.h>
 
 #include <wx/dnd.h>
+#include <wx/gauge.h>
+#include <wx/image.h>
+#include <wx/statbmp.h>
+#include <wx/statusbr.h>
+#include <wx/stattext.h>
 #include <wx/dcbuffer.h>
 #include <wx/msgdlg.h>
 #include <wx/popupwin.h>
@@ -275,6 +283,7 @@ FrameMain::FrameMain()
 : wxFrame(nullptr, -1, "", wxDefaultPosition, wxSize(920,700), wxDEFAULT_FRAME_STYLE | wxCLIP_CHILDREN)
 , context(agi::make_unique<agi::Context>())
 {
+	auto construction_start = std::chrono::steady_clock::now();
 	StartupLog("Entering FrameMain constructor");
 	AlignmentPickerTimer.SetOwner(this, ID_ALIGNMENT_PICKER_TIMER);
 
@@ -310,7 +319,8 @@ FrameMain::FrameMain()
 	menu::GetMenuBar("main", this, (wxID_HIGHEST + 1) + 10000, context.get());
 
 	StartupLog("Create status bar");
-	CreateStatusBar(2);
+	CreateStatusBar(3);
+	InitAutomationProgress();
 
 	StartupLog("Set icon");
 #ifdef _WIN32
@@ -334,12 +344,16 @@ FrameMain::FrameMain()
 	StartupLog("Display main window");
 	AddFullScreenButton(this);
 	Show();
+	LogStartupTiming("First visible frame");
 	SetDisplayMode(1, 1);
 
+	LOG_I("startup/timing") << "Main-window construction: " << StartupMilliseconds(construction_start) << " ms";
 	StartupLog("Leaving FrameMain constructor");
 }
 
 FrameMain::~FrameMain () {
+	automation_hide_timer.Stop();
+	automation_progress_connection.Disconnect();
 	HideAlignmentPicker();
 	// Stop session timers and destroy owned review views before child teardown.
 	context->audioController->SetTimingController(nullptr);
@@ -369,7 +383,12 @@ void FrameMain::InitContents() {
 	mainPanel = Panel;
 	Panel->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) { Position39Countdown(); event.Skip(); });
 #if defined(__WXMSW__) && wxCHECK_VERSION(3, 1, 3)
-	Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& event) { Position39Countdown(); event.Skip(); });
+	Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& event) {
+		ScaleAutomationProgress();
+		PositionAutomationProgress();
+		Position39Countdown();
+		event.Skip();
+	});
 #endif
 
 	StartupLog("Create subtitles grid");
@@ -400,6 +419,123 @@ void FrameMain::InitContents() {
 	StartupLog("Perform layout");
 	Layout();
 	StartupLog("Leaving InitContents");
+}
+
+void FrameMain::InitAutomationProgress() {
+	auto status = GetStatusBar();
+	int widths[] = {-1, -1, 0};
+	status->SetStatusWidths(3, widths);
+	auto dip = [this](int value) {
+#if wxCHECK_VERSION(3, 1, 0)
+		return FromDIP(value);
+#else
+		return value;
+#endif
+	};
+	automation_panel = new wxPanel(status, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxCLIP_CHILDREN);
+	automation_icon = new wxStaticBitmap(automation_panel, wxID_ANY, GETIMAGE(automation_toolbutton_16));
+	automation_title = new wxStaticText(automation_panel, wxID_ANY, _("Automation"));
+	automation_count = new wxStaticText(automation_panel, wxID_ANY, "0 / 0");
+	automation_gauge = new wxGauge(automation_panel, wxID_ANY, 1, wxDefaultPosition, wxSize(dip(72), dip(6)), wxGA_HORIZONTAL | wxGA_SMOOTH);
+	auto row = new wxBoxSizer(wxHORIZONTAL);
+	row->Add(automation_icon, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dip(4));
+	row->Add(automation_title, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dip(6));
+	row->Add(automation_gauge, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, dip(6));
+	row->Add(automation_count, 0, wxALIGN_CENTER_VERTICAL);
+	automation_panel->SetSizer(row);
+	ScaleAutomationProgress();
+	automation_panel->Hide();
+	auto details = [this](wxMouseEvent&) { ShowAutomationDialog(context.get()); };
+	automation_panel->Bind(wxEVT_LEFT_UP, details);
+	for (auto child : automation_panel->GetChildren()) {
+		child->Bind(wxEVT_LEFT_UP, details);
+		child->SetCursor(wxCursor(wxCURSOR_HAND));
+	}
+	status->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) { PositionAutomationProgress(); event.Skip(); });
+	automation_hide_timer.SetOwner(this);
+	Bind(wxEVT_TIMER, [this](wxTimerEvent&) { automation_panel->Hide(); PositionAutomationProgress(); }, automation_hide_timer.GetId());
+	automation_progress_connection = config::global_scripts->AddProgressListener(&FrameMain::UpdateAutomationProgress, this);
+	UpdateAutomationProgress(config::global_scripts->GetProgress());
+}
+
+void FrameMain::ScaleAutomationProgress() {
+#if wxCHECK_VERSION(3, 1, 0)
+	auto image = GETIMAGE(automation_toolbutton_16).ConvertToImage();
+	image.Rescale(FromDIP(16), FromDIP(16), wxIMAGE_QUALITY_HIGH);
+	automation_icon->SetBitmap(wxBitmap(image));
+	automation_gauge->SetMinSize(FromDIP(wxSize(72, 6)));
+	auto row = automation_panel->GetSizer();
+	row->GetItem(size_t(0))->SetBorder(FromDIP(4));
+	row->GetItem(size_t(1))->SetBorder(FromDIP(6));
+	row->GetItem(size_t(2))->SetBorder(FromDIP(6));
+#endif
+}
+
+void FrameMain::PositionAutomationProgress() {
+	auto status = GetStatusBar();
+	int padding = 6;
+#if wxCHECK_VERSION(3, 1, 0)
+	padding = FromDIP(padding);
+#endif
+	// Some native/generic status bars include the resize grip in their last
+	// field rectangle. Keep the count clear of it on both ports.
+	int grip = !IsMaximized() && (status->GetWindowStyleFlag() & wxSTB_SIZEGRIP)
+		? std::max(0, wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, status)) : 0;
+	int width = automation_panel->IsShown() ? std::min(status->GetClientSize().GetWidth() / 2, automation_panel->GetSizer()->GetMinSize().GetWidth() + 2 * padding + grip) : 0;
+	if (width != automation_status_width) {
+		automation_status_width = width;
+		int widths[] = {-1, -1, width};
+		status->SetStatusWidths(3, widths);
+	}
+	if (!width) return;
+	wxRect rect;
+	if (status->GetFieldRect(2, rect)) {
+		rect.width = std::max(0, rect.width - grip);
+		rect.Deflate(3, 2);
+		automation_panel->SetSize(rect);
+		automation_panel->Layout();
+	}
+}
+
+void FrameMain::UpdateAutomationProgress(Automation4::AutoloadProgress const& progress) {
+	automation_hide_timer.Stop();
+	if (!progress.total && !progress.failed) {
+		automation_panel->Hide();
+		PositionAutomationProgress();
+		return;
+	}
+	auto title = progress.failed ? _("Automation (!)") : _("Automation");
+	auto completed = progress.completed, total = progress.total;
+	if (progress.loading && progress.phase != Automation4::AutoloadPhase::NoPhase) {
+		using Phase = Automation4::AutoloadPhase;
+		switch (progress.phase) {
+			case Phase::Bundled: title = _("Loading bundled scripts"); break;
+			case Phase::External: title = _("Loading external scripts"); break;
+			case Phase::DependencyControl: title = _("Loading DependencyControl scripts"); break;
+			case Phase::SingleScript: title = _("Loading Automation script"); break;
+			case Phase::NoPhase: break;
+		}
+		completed = progress.phase_completed;
+		total = progress.phase_total;
+	}
+	auto count = wxString::Format("%zu / %zu", completed, total);
+	if (automation_title->GetLabelText() != title) automation_title->SetLabelText(title);
+	if (automation_count->GetLabelText() != count) automation_count->SetLabelText(count);
+	auto range = static_cast<int>(std::max<size_t>(1, total));
+	auto value = static_cast<int>(completed);
+	if (automation_gauge->GetRange() != range) automation_gauge->SetRange(range);
+	if (automation_gauge->GetValue() != value) automation_gauge->SetValue(value);
+	automation_gauge->Show(total != 0);
+	wxString details = wxString::Format(_("Automation: %zu / %zu completed, %zu failed"), progress.completed, progress.total, progress.failed);
+	if (!progress.filename.empty()) details += "\n" + to_wx(progress.filename);
+	if (!progress.loading && progress.failed)
+		for (auto const& error : config::global_scripts->GetErrors()) details += "\n" + to_wx(error);
+	details += "\n" + _("Click to open Automation Manager");
+	automation_panel->SetToolTip(details);
+	for (auto child : automation_panel->GetChildren()) child->SetToolTip(details);
+	automation_panel->Show();
+	PositionAutomationProgress();
+	if (!progress.loading && !progress.failed) automation_hide_timer.StartOnce(2000);
 }
 
 void FrameMain::SetDisplayMode(int video, int audio) {
