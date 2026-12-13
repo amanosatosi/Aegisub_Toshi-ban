@@ -48,6 +48,10 @@ fi
 
 build_date="$(date "+%Y-%m-%d %H:%M %Z")"
 
+git_version_str="Toshi-ban v4.0"
+installer_version="4.0.0"
+resource_version="4, 0, 0"
+
 new_version_h="\
 #define BUILD_GIT_VERSION_NUMBER ${git_revision}
 #define BUILD_GIT_HASH \"${git_commit}\"

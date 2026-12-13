@@ -49,10 +49,6 @@ $gitHash = git -C $repositoryRootPath rev-parse --short HEAD 2>$null
 $gitVersionString = $gitRevision, $gitBranch, $gitHash -join '-'
 $exactGitTag = git -C $repositoryRootPath describe --exact-match --tags 2>$null
 
-if ($gitVersionString -eq $version['BUILD_GIT_VERSION_STRING'] -and $version.ContainsKey('BUILD_GIT_HASH')) {
-  exit 0
-}
-
 if ($exactGitTag -match $semVerMatch) {
   $version['TAGGED_RELEASE'] = $true
   $version['RESOURCE_BASE_VERSION'] = $Matches[1..3]
@@ -88,9 +84,11 @@ if (-not $version.ContainsKey('INSTALLER_VERSION')) {
 }
 
 
+$version['INSTALLER_VERSION'] = '4.0.0'
+$version['RESOURCE_BASE_VERSION'] = @(4, 0, 0)
 $version['BUILD_GIT_VERSION_NUMBER'] = $gitRevision
 $version['BUILD_GIT_HASH'] = git -C $repositoryRootPath rev-parse HEAD
-$version['BUILD_GIT_VERSION_STRING'] = $gitVersionString
+$version['BUILD_GIT_VERSION_STRING'] = 'Toshi-ban v4.0'
 
 $version.GetEnumerator() | %{
   $type = $_.Value.GetType()

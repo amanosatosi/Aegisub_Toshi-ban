@@ -11,14 +11,14 @@
 #define BUILD_GIT_VERSION_FILENAME StringChange(BUILD_GIT_VERSION_STRING, "/", "-")
 
 [Setup]
-AppName=Aegisub
-AppVerName=Aegisub {#BUILD_GIT_VERSION_STRING}
-AppVersion={#INSTALLER_VERSION}
+AppName=Aegisub Toshi-ban
+AppVerName=Aegisub Toshi-ban v4.0
+AppVersion=4.0.0
 AppPublisher=Aegisub Team
 AppPublisherURL=http://www.aegisub.org/
 AppSupportURL=https://github.com/Aegsiub/Aegisub/issues
 AppCopyright=2005-{#CURRENT_YEAR} The Aegisub Team
-VersionInfoVersion=0.0.{#BUILD_GIT_VERSION_NUMBER}.0
+VersionInfoVersion=4.0.0.0
 DefaultGroupName=Aegisub
 AllowNoIcons=true
 OutputDir={#BUILD_ROOT}
@@ -39,8 +39,8 @@ UninstallDisplayIcon={app}\aegisub.exe
 WizardImageFile={#INSTALLER_DIR}\welcome-large.bmp
 WizardSmallImageFile={#INSTALLER_DIR}\aegisub-large.bmp
 
-OutputBaseFilename=Aegisub-{#BUILD_GIT_VERSION_FILENAME}
-VersionInfoDescription=Aegisub {#BUILD_GIT_VERSION_STRING}
+OutputBaseFilename=Aegisub-Toshi-ban-v4.0
+VersionInfoDescription=Aegisub Toshi-ban v4.0
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
