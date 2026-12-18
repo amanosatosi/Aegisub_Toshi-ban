@@ -64,11 +64,14 @@ constexpr double min_scale_change = 0.995;
 constexpr double max_scale_change = 1.005;
 constexpr double scale_deadband_log = 0.002;
 constexpr double scale_smoothing_alpha = 0.35;
+constexpr double max_rotation_change_deg = 35.0;
+constexpr double rotated_prepass_trigger_confidence = 0.85;
 
 struct TemplateMatchResult {
 	bool valid = false;
 	bool position_clamped = false;
 	double confidence = 0.0;
+	double coarse_rotation_deg = 0.0;
 	cv::Rect pattern_rect;
 	cv::Rect search_rect;
 	MotionTrackMarker marker;
@@ -102,6 +105,24 @@ cv::Rect ClampRect(double cx, double cy, double size, int width, int height) {
 bool Contains(cv::Rect const& rect, cv::Point2f const& point) {
 	return point.x >= rect.x && point.y >= rect.y &&
 		point.x < rect.x + rect.width && point.y < rect.y + rect.height;
+}
+
+cv::Mat CreateRotatedMarkerMask(cv::Size image_size, double cx, double cy, double size, double rotation_deg) {
+	cv::Mat mask = cv::Mat::zeros(image_size, CV_8UC1);
+	double half = std::max(2.0, size / 2.0);
+	double rad = rotation_deg * pi / 180.0;
+	double c = std::cos(rad);
+	double s = std::sin(rad);
+	double const lx[4] = {-half, half, half, -half};
+	double const ly[4] = {-half, -half, half, half};
+	cv::Point corners[4];
+	for (int i = 0; i < 4; ++i) {
+		corners[i] = cv::Point(
+			static_cast<int>(std::lround(cx + lx[i] * c - ly[i] * s)),
+			static_cast<int>(std::lround(cy + lx[i] * s + ly[i] * c)));
+	}
+	cv::fillConvexPoly(mask, corners, 4, cv::Scalar(255));
+	return mask;
 }
 
 double QuadraticPeakOffset(float before, float center, float after) {
@@ -293,6 +314,122 @@ TemplateMatchResult RunTemplatePrepass(
 	return match;
 }
 
+TemplateMatchResult RunRotatedTemplatePrepass(
+	cv::Mat const& prev_gray,
+	cv::Mat const& next_gray,
+	MotionTrackMarker const& pattern_marker,
+	MotionTrackMarker const& search_marker,
+	MotionTrackSettings const& settings,
+	TemplateMatchResult const& base_match) {
+
+	TemplateMatchResult match;
+	double square_size = std::max(8.0, pattern_marker.size);
+	double inscribed = std::max(6.0, square_size * 0.7071067811865476);
+	cv::Rect search_rect = base_match.search_rect;
+	if (base_match.pattern_rect.width < 8 || base_match.pattern_rect.height < 8 ||
+		search_rect.width < static_cast<int>(std::ceil(inscribed)) + 2 ||
+		search_rect.height < static_cast<int>(std::ceil(inscribed)) + 2)
+		return match;
+
+	double texture = PatchStdDev(prev_gray(base_match.pattern_rect));
+	double scale = std::min(1.0, 36.0 / inscribed);
+	int t_dim = std::max(6, static_cast<int>(std::lround(inscribed * scale)));
+	int s_w = std::max(t_dim + 1, static_cast<int>(std::lround(search_rect.width * scale)));
+	int s_h = std::max(t_dim + 1, static_cast<int>(std::lround(search_rect.height * scale)));
+	double scale_x = static_cast<double>(s_w) / static_cast<double>(search_rect.width);
+	double scale_y = static_cast<double>(s_h) / static_cast<double>(search_rect.height);
+	double scale_avg = 0.5 * (scale_x + scale_y);
+	double t_half = static_cast<double>(t_dim) / 2.0;
+
+	cv::Mat search_small;
+	cv::resize(next_gray(search_rect), search_small, cv::Size(s_w, s_h), 0.0, 0.0, cv::INTER_AREA);
+	cv::Mat search_patch = PrepareMatchPatch(search_small, settings.brightness_normalize);
+
+	auto eval_angle = [&](double angle_deg, double& out_cx, double& out_cy) -> double {
+		double rad = angle_deg * pi / 180.0;
+		double c = std::cos(rad) * scale_avg;
+		double s = std::sin(rad) * scale_avg;
+		cv::Mat warp = (cv::Mat_<double>(2, 3) <<
+			c, -s, t_half - (c * pattern_marker.cx - s * pattern_marker.cy),
+			s,  c, t_half - (s * pattern_marker.cx + c * pattern_marker.cy));
+
+		cv::Mat templ;
+		cv::warpAffine(prev_gray, templ, warp, cv::Size(t_dim, t_dim), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+		cv::Mat templ_patch = PrepareMatchPatch(templ, settings.brightness_normalize);
+
+		cv::Mat response;
+		cv::matchTemplate(search_patch, templ_patch, response, cv::TM_CCOEFF_NORMED);
+		double max_value = 0.0;
+		cv::Point max_loc;
+		cv::minMaxLoc(response, nullptr, &max_value, nullptr, &max_loc);
+		if (!std::isfinite(max_value))
+			return 0.0;
+
+		cv::Point2d subpixel = RefineTemplatePeak(response, max_loc);
+		out_cx = search_rect.x + (max_loc.x + subpixel.x + t_half) / scale_x;
+		out_cy = search_rect.y + (max_loc.y + subpixel.y + t_half) / scale_y;
+		return std::clamp(max_value, 0.0, 1.0);
+	};
+
+	double best_cx = search_marker.cx;
+	double best_cy = search_marker.cy;
+	double best_angle = 0.0;
+	double best_score = eval_angle(0.0, best_cx, best_cy);
+
+	double const coarse_angles[] = {-30.0, -24.0, -18.0, -12.0, -6.0, 6.0, 12.0, 18.0, 24.0, 30.0};
+	for (double ang : coarse_angles) {
+		double cx = 0.0;
+		double cy = 0.0;
+		double score = eval_angle(ang, cx, cy);
+		if (score > best_score) {
+			best_score = score;
+			best_angle = ang;
+			best_cx = cx;
+			best_cy = cy;
+		}
+	}
+
+	double center_angle = best_angle;
+	double const fine_offsets[] = {-3.0, 3.0};
+	for (double delta : fine_offsets) {
+		double ang = center_angle + delta;
+		double cx = 0.0;
+		double cy = 0.0;
+		double score = eval_angle(ang, cx, cy);
+		if (score > best_score) {
+			best_score = score;
+			best_angle = ang;
+			best_cx = cx;
+			best_cy = cy;
+		}
+	}
+
+	match.valid = true;
+	match.pattern_rect = base_match.pattern_rect;
+	match.search_rect = search_rect;
+	match.coarse_rotation_deg = best_angle;
+	match.confidence = best_score;
+	if (texture < 1.0)
+		match.confidence = std::min(match.confidence, 0.35);
+
+	double dx = best_cx - search_marker.cx;
+	double dy = best_cy - search_marker.cy;
+	double jump = std::sqrt(dx * dx + dy * dy);
+	double max_jump = std::max(search_marker.search_size, search_marker.size) / 2.0;
+	if (jump > max_jump && jump > 0.0) {
+		double jump_scale = max_jump / jump;
+		best_cx = search_marker.cx + dx * jump_scale;
+		best_cy = search_marker.cy + dy * jump_scale;
+		match.position_clamped = true;
+	}
+
+	match.marker = search_marker;
+	match.marker.cx = std::clamp(best_cx, 0.0, static_cast<double>(std::max(0, next_gray.cols - 1)));
+	match.marker.cy = std::clamp(best_cy, 0.0, static_cast<double>(std::max(0, next_gray.rows - 1)));
+	match.marker.search_size = std::max(match.marker.search_size, match.marker.size);
+	return match;
+}
+
 AffineRefinement RefineAffine(
 	cv::Mat const& prev_gray,
 	cv::Mat const& next_gray,
@@ -301,75 +438,172 @@ AffineRefinement RefineAffine(
 	MotionTrackMode mode) {
 
 	AffineRefinement refinement;
-	cv::Mat mask = cv::Mat::zeros(prev_gray.size(), CV_8UC1);
-	mask(match.pattern_rect).setTo(255);
-
-	std::vector<cv::Point2f> points;
-	cv::goodFeaturesToTrack(prev_gray, points, 80, 0.01, 4.0, mask, 3, false, 0.04);
-	if (points.size() < 3)
-		return refinement;
-
-	cv::Point2f prepass_delta(
-		static_cast<float>(match.marker.cx - pattern_marker.cx),
-		static_cast<float>(match.marker.cy - pattern_marker.cy));
-	std::vector<cv::Point2f> next_points;
-	next_points.reserve(points.size());
-	for (auto const& point : points)
-		next_points.push_back(point + prepass_delta);
-
-	std::vector<unsigned char> status;
-	std::vector<float> err;
-	cv::calcOpticalFlowPyrLK(
-		prev_gray,
-		next_gray,
-		points,
-		next_points,
-		status,
-		err,
-		cv::Size(21, 21),
-		3,
-		cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01),
-		cv::OPTFLOW_USE_INITIAL_FLOW);
-
-	std::vector<cv::Point2f> back_points;
-	std::vector<unsigned char> back_status;
-	std::vector<float> back_err;
-	cv::calcOpticalFlowPyrLK(
-		next_gray,
-		prev_gray,
-		next_points,
-		back_points,
-		back_status,
-		back_err,
-		cv::Size(21, 21),
-		3,
-		cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01));
-
 	double refine_size = std::max(match.marker.size * 1.75, pattern_marker.size);
 	cv::Rect refine_rect = ClampRect(match.marker.cx, match.marker.cy, refine_size, next_gray.cols, next_gray.rows);
 	double max_delta_error = std::max(6.0, pattern_marker.size * 0.50);
 
+	std::vector<cv::Point2f> points;
 	std::vector<cv::Point2f> good_from;
 	std::vector<cv::Point2f> good_to;
-	for (size_t i = 0; i < points.size(); ++i) {
-		if (!status[i])
-			continue;
-		if (i >= back_status.size() || !back_status[i])
-			continue;
-		double fb_error_x = back_points[i].x - points[i].x;
-		double fb_error_y = back_points[i].y - points[i].y;
-		if (std::sqrt(fb_error_x * fb_error_x + fb_error_y * fb_error_y) > max_lk_forward_backward_error)
-			continue;
-		if (!Contains(refine_rect, next_points[i]))
-			continue;
 
-		double delta_error_x = (next_points[i].x - points[i].x) - prepass_delta.x;
-		double delta_error_y = (next_points[i].y - points[i].y) - prepass_delta.y;
-		if (std::sqrt(delta_error_x * delta_error_x + delta_error_y * delta_error_y) > max_delta_error)
-			continue;
+	if (HasRotation(mode)) {
+		// Derotate a local ROI of next_gray by -coarse_rotation_deg so LK windows see
+		// near-zero rotation even during fast spins, and mask corners inside the rotated box.
+		int max_dim = std::max(prev_gray.cols, prev_gray.rows) * 2;
+		int roi_dim = std::min(max_dim, static_cast<int>(std::lround(std::max(pattern_marker.size * 2.5, 96.0))));
+		if (roi_dim < 16)
+			return refinement;
+		double roi_half = static_cast<double>(roi_dim) / 2.0;
 
-		good_from.push_back(points[i]);
-		good_to.push_back(next_points[i]);
+		cv::Mat prev_to_roi = (cv::Mat_<double>(2, 3) <<
+			1.0, 0.0, roi_half - pattern_marker.cx,
+			0.0, 1.0, roi_half - pattern_marker.cy);
+		cv::Mat prev_roi;
+		cv::warpAffine(prev_gray, prev_roi, prev_to_roi, cv::Size(roi_dim, roi_dim), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+
+		double rad = match.coarse_rotation_deg * pi / 180.0;
+		double c = std::cos(rad);
+		double s = std::sin(rad);
+		cv::Mat next_to_roi = (cv::Mat_<double>(2, 3) <<
+			 c, s, roi_half - (c * match.marker.cx + s * match.marker.cy),
+			-s, c, roi_half - (-s * match.marker.cx + c * match.marker.cy));
+		cv::Mat next_derot_roi;
+		cv::warpAffine(next_gray, next_derot_roi, next_to_roi, cv::Size(roi_dim, roi_dim), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+
+		cv::Mat next_from_roi;
+		cv::invertAffineTransform(next_to_roi, next_from_roi);
+
+		cv::Mat mask = CreateRotatedMarkerMask(prev_roi.size(), roi_half, roi_half, pattern_marker.size, pattern_marker.rotation_deg);
+		cv::goodFeaturesToTrack(prev_roi, points, 80, 0.01, 4.0, mask, 3, false, 0.04);
+		if (points.size() < 3)
+			return refinement;
+
+		std::vector<cv::Point2f> next_points = points;
+		std::vector<unsigned char> status;
+		std::vector<float> err;
+		cv::calcOpticalFlowPyrLK(
+			prev_roi,
+			next_derot_roi,
+			points,
+			next_points,
+			status,
+			err,
+			cv::Size(21, 21),
+			3,
+			cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01),
+			cv::OPTFLOW_USE_INITIAL_FLOW);
+
+		std::vector<cv::Point2f> back_points;
+		std::vector<unsigned char> back_status;
+		std::vector<float> back_err;
+		cv::calcOpticalFlowPyrLK(
+			next_derot_roi,
+			prev_roi,
+			next_points,
+			back_points,
+			back_status,
+			back_err,
+			cv::Size(21, 21),
+			3,
+			cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01));
+
+		cv::Rect prev_bounds(0, 0, prev_gray.cols, prev_gray.rows);
+		double prev_off_x = pattern_marker.cx - roi_half;
+		double prev_off_y = pattern_marker.cy - roi_half;
+		for (size_t i = 0; i < points.size(); ++i) {
+			if (!status[i])
+				continue;
+			if (i >= back_status.size() || !back_status[i])
+				continue;
+			double fb_error_x = back_points[i].x - points[i].x;
+			double fb_error_y = back_points[i].y - points[i].y;
+			if (std::sqrt(fb_error_x * fb_error_x + fb_error_y * fb_error_y) > max_lk_forward_backward_error)
+				continue;
+
+			double delta_error_x = next_points[i].x - points[i].x;
+			double delta_error_y = next_points[i].y - points[i].y;
+			if (std::sqrt(delta_error_x * delta_error_x + delta_error_y * delta_error_y) > max_delta_error)
+				continue;
+
+			cv::Point2f orig_from(
+				static_cast<float>(points[i].x + prev_off_x),
+				static_cast<float>(points[i].y + prev_off_y));
+			cv::Point2f orig_to(
+				static_cast<float>(next_from_roi.at<double>(0, 0) * next_points[i].x +
+					next_from_roi.at<double>(0, 1) * next_points[i].y + next_from_roi.at<double>(0, 2)),
+				static_cast<float>(next_from_roi.at<double>(1, 0) * next_points[i].x +
+					next_from_roi.at<double>(1, 1) * next_points[i].y + next_from_roi.at<double>(1, 2)));
+			if (!Contains(prev_bounds, orig_from) || !Contains(refine_rect, orig_to))
+				continue;
+
+			good_from.push_back(orig_from);
+			good_to.push_back(orig_to);
+		}
+	}
+	else {
+		cv::Mat mask = cv::Mat::zeros(prev_gray.size(), CV_8UC1);
+		mask(match.pattern_rect).setTo(255);
+
+		cv::goodFeaturesToTrack(prev_gray, points, 80, 0.01, 4.0, mask, 3, false, 0.04);
+		if (points.size() < 3)
+			return refinement;
+
+		cv::Point2f prepass_delta(
+			static_cast<float>(match.marker.cx - pattern_marker.cx),
+			static_cast<float>(match.marker.cy - pattern_marker.cy));
+		std::vector<cv::Point2f> next_points;
+		next_points.reserve(points.size());
+		for (auto const& point : points)
+			next_points.push_back(point + prepass_delta);
+
+		std::vector<unsigned char> status;
+		std::vector<float> err;
+		cv::calcOpticalFlowPyrLK(
+			prev_gray,
+			next_gray,
+			points,
+			next_points,
+			status,
+			err,
+			cv::Size(21, 21),
+			3,
+			cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01),
+			cv::OPTFLOW_USE_INITIAL_FLOW);
+
+		std::vector<cv::Point2f> back_points;
+		std::vector<unsigned char> back_status;
+		std::vector<float> back_err;
+		cv::calcOpticalFlowPyrLK(
+			next_gray,
+			prev_gray,
+			next_points,
+			back_points,
+			back_status,
+			back_err,
+			cv::Size(21, 21),
+			3,
+			cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01));
+
+		for (size_t i = 0; i < points.size(); ++i) {
+			if (!status[i])
+				continue;
+			if (i >= back_status.size() || !back_status[i])
+				continue;
+			double fb_error_x = back_points[i].x - points[i].x;
+			double fb_error_y = back_points[i].y - points[i].y;
+			if (std::sqrt(fb_error_x * fb_error_x + fb_error_y * fb_error_y) > max_lk_forward_backward_error)
+				continue;
+			if (!Contains(refine_rect, next_points[i]))
+				continue;
+
+			double delta_error_x = (next_points[i].x - points[i].x) - prepass_delta.x;
+			double delta_error_y = (next_points[i].y - points[i].y) - prepass_delta.y;
+			if (std::sqrt(delta_error_x * delta_error_x + delta_error_y * delta_error_y) > max_delta_error)
+				continue;
+
+			good_from.push_back(points[i]);
+			good_to.push_back(next_points[i]);
+		}
 	}
 
 	int min_good_points = HasSize(mode) ? min_scale_lk_points : 3;
@@ -433,7 +667,7 @@ void ClampFrameToPlausibleChange(MotionTrackMarker& marker, MotionTrackMarker co
 		marker.size = SmoothScaleSize(previous.size, marker.size);
 
 	double rotation_change = NormalizeAngleDelta(marker.rotation_deg - previous.rotation_deg);
-	marker.rotation_deg = previous.rotation_deg + std::clamp(rotation_change, -5.0, 5.0);
+	marker.rotation_deg = previous.rotation_deg + std::clamp(rotation_change, -max_rotation_change_deg, max_rotation_change_deg);
 	marker.search_size = std::max(marker.search_size, marker.size);
 }
 
@@ -455,8 +689,11 @@ MotionTrackStepResult DirectAffineTrack(
 	if (pattern_rect.width < 4 || pattern_rect.height < 4 || search_rect.width < 4 || search_rect.height < 4)
 		return MakeResult(target_frame, search_marker, 0.0, MotionTrackState::Lost);
 
-	cv::Mat mask = cv::Mat::zeros(prev_gray.size(), CV_8UC1);
-	mask(pattern_rect).setTo(255);
+	cv::Mat mask = HasRotation(settings.mode)
+		? CreateRotatedMarkerMask(prev_gray.size(), pattern_marker.cx, pattern_marker.cy, square_size, pattern_marker.rotation_deg)
+		: cv::Mat::zeros(prev_gray.size(), CV_8UC1);
+	if (!HasRotation(settings.mode))
+		mask(pattern_rect).setTo(255);
 
 	std::vector<cv::Point2f> points;
 	cv::goodFeaturesToTrack(prev_gray, points, 80, 0.01, 4.0, mask, 3, false, 0.04);
@@ -584,6 +821,12 @@ MotionTrackStepResult MotionTrackEngine::TrackFrame(
 	if (!match.valid)
 		return MakeResult(target_frame, search_marker, 0.0, MotionTrackState::Lost);
 
+	if (HasRotation(settings.mode) && match.confidence < rotated_prepass_trigger_confidence) {
+		TemplateMatchResult rotated_match = RunRotatedTemplatePrepass(prev_gray, next_gray, pattern_marker, search_marker, settings, match);
+		if (rotated_match.valid && rotated_match.confidence > match.confidence)
+			match = rotated_match;
+	}
+
 	if (match.confidence < low_threshold)
 		return MakeResult(target_frame, search_marker, match.confidence, MotionTrackState::Lost);
 
@@ -593,24 +836,25 @@ MotionTrackStepResult MotionTrackEngine::TrackFrame(
 	if (!HasFullModel(settings.mode))
 		return MakeResult(target_frame, match.marker, match.confidence, match.confidence < high_threshold ? MotionTrackState::WeakTracked : MotionTrackState::Tracked);
 
-	if (match.confidence < high_threshold)
+	if (!HasRotation(settings.mode) && match.confidence < high_threshold)
 		return MakeResult(target_frame, match.marker, match.confidence, MotionTrackState::WeakTracked);
 
 	// Prepass mimics Blender-style two-pass tracking: location first, full model refinement second.
 	// PositionSize intentionally keeps template translation separate from conservative scale estimation
 	// so affine size noise cannot become subtitle-visible position jitter.
 	MotionTrackMarker next_marker = match.marker;
-	MotionTrackState state = MotionTrackState::Tracked;
+	MotionTrackState state = match.confidence >= high_threshold ? MotionTrackState::Tracked : MotionTrackState::WeakTracked;
 	double output_confidence = match.confidence;
 	AffineRefinement refinement = RefineAffine(prev_gray, next_gray, match, pattern_marker, settings.mode);
 	if (refinement.valid) {
 		output_confidence = std::min(match.confidence, 0.5 + refinement.confidence * 0.5);
-		if (output_confidence >= high_threshold) {
+		double accept_threshold = HasRotation(settings.mode) ? medium_threshold : high_threshold;
+		if (output_confidence >= accept_threshold) {
 			if (ShouldUseAffineCenter(settings.mode, refinement, match.confidence, high_threshold)) {
 				next_marker.cx = refinement.cx;
 				next_marker.cy = refinement.cy;
 			}
-			if (HasSize(settings.mode)) {
+			if (HasSize(settings.mode) && output_confidence >= high_threshold) {
 				double scale_change = refinement.size / std::max(4.0, search_marker.size);
 				if (std::isfinite(scale_change))
 					next_marker.size = refinement.size;
@@ -618,12 +862,16 @@ MotionTrackStepResult MotionTrackEngine::TrackFrame(
 			if (HasRotation(settings.mode)) {
 				next_marker.rotation_deg = refinement.rotation_deg;
 			}
+			state = output_confidence >= high_threshold ? MotionTrackState::Tracked : MotionTrackState::WeakTracked;
 		}
 		else
 			state = MotionTrackState::WeakTracked;
 	}
-	else
+	else {
+		if (HasRotation(settings.mode) && std::abs(match.coarse_rotation_deg) > 0.01)
+			next_marker.rotation_deg = pattern_marker.rotation_deg + match.coarse_rotation_deg;
 		state = MotionTrackState::WeakTracked;
+	}
 
 	ClampFrameToPlausibleChange(next_marker, search_marker);
 	return MakeResult(target_frame, next_marker, output_confidence, state);

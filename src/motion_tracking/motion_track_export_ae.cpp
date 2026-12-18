@@ -63,6 +63,7 @@ void ApplyTinyJitterCleanup(std::vector<MotionTrackFrame>& frames, MotionTrackEx
 	auto locked = LockedFrames(frames, settings);
 	double threshold = std::max(0.0, settings.cleanup_threshold);
 	double scale_threshold = threshold * 0.01;
+	double rotation_threshold = threshold * 0.2;
 	for (size_t i = 1; i < frames.size(); ++i) {
 		if (locked.count(frames[i].frame))
 			continue;
@@ -80,7 +81,7 @@ void ApplyTinyJitterCleanup(std::vector<MotionTrackFrame>& frames, MotionTrackEx
 			if (std::abs(frames[i].scale_y - frames[i - 1].scale_y) < scale_threshold)
 				frames[i].scale_y = frames[i - 1].scale_y;
 		}
-		if (ModeHasRotation(settings.mode) && std::abs(frames[i].rotation_deg - frames[i - 1].rotation_deg) < threshold)
+		if (ModeHasRotation(settings.mode) && std::abs(frames[i].rotation_deg - frames[i - 1].rotation_deg) < rotation_threshold)
 			frames[i].rotation_deg = frames[i - 1].rotation_deg;
 	}
 }
